@@ -73,6 +73,7 @@ dev = [
 
 [project.urls]
 Homepage = "https://doi.org/10.64898/2026.05.19.725242"
+Project = "https://mcclainthiel.com/papers/plasmidlm/"
 Repository = "https://github.com/McClain-Thiel/PlasmidLLM"
 Paper = "https://doi.org/10.64898/2026.05.19.725242"
 Models = "https://huggingface.co/McClain/PlasmidLM-kmer6-GRPO-plannotate"

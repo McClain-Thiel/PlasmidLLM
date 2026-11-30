@@ -79,6 +79,11 @@ External bioinformatics binaries (`blastn`, `makeblastdb`, `dustmasker`, `pLanno
 | Auxiliary paper diagnostics | `python experiments/neurips_rebuttal/manuscript_diagnostics.py` | `manuscript_diagnostics.json` (Tables 1/5/6/7/9, virulence screen) |
 | Publication figures | `python eval/scripts/generate_figures.py --out-dir eval/figures/paper` | Figures 1 & 3–9 (`.pdf`/`.png`) |
 
+## Related Work
+
+- **PlasmidLM Project Page:** https://mcclainthiel.com/papers/plasmidlm/
+- **Companion ICML 2026 Paper (`PlasmidRL`):** *Effects of Structural Reward Shaping on Biophysical Properties in RL-Trained Plasmid Generators* ([PMLR 306:120490–120503](https://proceedings.mlr.press/v306/thiel26a.html) · [arXiv:2611.36185](https://arxiv.org/abs/2611.36185) · [`UCL-CSSB/PlasmidRL`](https://github.com/UCL-CSSB/PlasmidRL))
+
 ## Citation
 
 ```bibtex
