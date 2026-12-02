@@ -2,6 +2,9 @@ import contextlib
 
 import torch
 
+# Bundle the custom classes referenced by the serialized model and tokenizer.
+from plasmid_llm.models.hf_plasmid_lm import PlasmidKmerTokenizer, PlasmidLMForCausalLM
+
 
 class Model:
     def setup(self, artifacts):
