@@ -106,3 +106,13 @@ def test_post_training_config_forwards_new_grpo_fields():
     kwargs = cfg.algorithm_kwargs()
     assert kwargs["eos_penalty"] == 0.15
     assert kwargs["length_norm_mode"] == "fixed_max"
+
+
+def test_nonfinite_metric_guard():
+    from post_training.runners.run import _nonfinite_metric_names
+
+    valid = {"loss": 0.0, "mean_reward": 0.5, "kl": 0.0, "grad_norm": 1.0}
+    assert _nonfinite_metric_names(valid) == []
+    assert _nonfinite_metric_names({**valid, "loss": float("nan")}) == ["loss"]
+    assert _nonfinite_metric_names({**valid, "grad_norm": float("inf")}) == ["grad_norm"]
+    assert _nonfinite_metric_names({}) == ["loss", "mean_reward", "kl", "grad_norm"]

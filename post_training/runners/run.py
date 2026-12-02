@@ -10,7 +10,9 @@ Usage:
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
+import math
 import os
 import sys
 from pathlib import Path
@@ -31,6 +33,19 @@ logging.basicConfig(
     format="%(asctime)s %(name)s %(levelname)s %(message)s",
 )
 log = logging.getLogger(__name__)
+
+
+def _nonfinite_metric_names(metrics: dict) -> list[str]:
+    """Return required optimization metrics that are missing or non-finite."""
+    invalid = []
+    for name in ("loss", "mean_reward", "kl", "grad_norm"):
+        try:
+            finite = math.isfinite(float(metrics[name]))
+        except (KeyError, TypeError, ValueError):
+            finite = False
+        if not finite:
+            invalid.append(name)
+    return invalid
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -251,6 +266,8 @@ def _run(cfg: PostTrainingConfig) -> None:
     if os.environ.get("PLASMID_QUALIA") == "1":
         from post_training.qualia_logging import QualiaGRPOTracker
         qualia_tracker = QualiaGRPOTracker(cfg)
+    nonfinite_streak = 0
+    last_valid_checkpoint = None
     for step in range(1, cfg.steps + 1):
         batch = next(prompt_iter)
         metrics = algo.step(actors, batch, scorer)
@@ -268,10 +285,31 @@ def _run(cfg: PostTrainingConfig) -> None:
             metrics.get("time/total", metrics.get("time_total", 0)),
         )
 
+        nonfinite = _nonfinite_metric_names(metrics)
+        if nonfinite:
+            nonfinite_streak += 1
+            diagnostic = Path(cfg.checkpoint_dir) / f"nonfinite_step_{step}.json"
+            diagnostic.parent.mkdir(parents=True, exist_ok=True)
+            diagnostic.write_text(json.dumps({
+                "step": step,
+                "nonfinite_metrics": nonfinite,
+                "last_valid_checkpoint": last_valid_checkpoint,
+                "metrics": metrics,
+            }, indent=2, default=str))
+            log.error("Non-finite metrics at step %d: %s; diagnostic=%s", step, nonfinite, diagnostic)
+            if nonfinite_streak >= 3:
+                raise FloatingPointError(
+                    f"Stopping after {nonfinite_streak} non-finite steps; "
+                    f"last valid checkpoint: {last_valid_checkpoint}"
+                )
+        else:
+            nonfinite_streak = 0
+
         if cfg.checkpoint_every and step % cfg.checkpoint_every == 0:
             ckpt = f"{cfg.checkpoint_dir}/step_{step}"
             s3 = f"{cfg.s3_checkpoint_prefix}/step_{step}" if cfg.s3_checkpoint_prefix else None
             ray.get(actors[0].save_checkpoint.remote(ckpt, s3_dest=s3))
+            last_valid_checkpoint = ckpt
             log.info("Checkpoint → %s", ckpt)
 
         if eval_prompts and cfg.eval_every and step % cfg.eval_every == 0:

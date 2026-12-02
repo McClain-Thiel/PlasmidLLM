@@ -20,6 +20,7 @@ import contextlib
 import copy
 import logging
 import math
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -127,12 +128,16 @@ class ModelActor:
 
         # Policy/reference forwards and micro-batch backward calls have different
         # tensor lifetimes; CUDA graph replay can overwrite saved activations.
-        try:
-            self.model = torch.compile(self.model, options={"triton.cudagraphs": False})
-            self.ref_model = torch.compile(self.ref_model, options={"triton.cudagraphs": False})
-            log.info("torch.compile(CUDA graphs disabled) applied to policy and ref models")
-        except Exception as e:
-            log.warning("torch.compile failed, falling back to eager mode: %s", e)
+        # Variable prompt lengths also trigger expensive backward recompiles.
+        if os.environ.get("PLASMID_POST_TRAIN_COMPILE", "1") == "1":
+            try:
+                self.model = torch.compile(self.model, options={"triton.cudagraphs": False})
+                self.ref_model = torch.compile(self.ref_model, options={"triton.cudagraphs": False})
+                log.info("torch.compile(CUDA graphs disabled) applied to policy and ref models")
+            except Exception as e:
+                log.warning("torch.compile failed, falling back to eager mode: %s", e)
+        else:
+            log.info("torch.compile disabled for variable-length post-training")
 
         self.optimizer = torch.optim.AdamW(
             self.model.parameters(), lr=learning_rate, weight_decay=weight_decay,

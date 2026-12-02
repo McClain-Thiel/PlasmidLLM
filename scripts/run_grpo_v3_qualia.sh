@@ -9,6 +9,7 @@ export PLASMID_TRAIN_PROMPTS="${PLASMID_TRAIN_PROMPTS:-data/cluster_v3/train.par
 export PLASMID_VALIDATION_PROMPTS="${PLASMID_VALIDATION_PROMPTS:-data/cluster_v3/validation.parquet}"
 export PLASMID_STEPS="${PLASMID_STEPS:-100}"
 export PLASMID_CHECKPOINT_EVERY="${PLASMID_CHECKPOINT_EVERY:-100}"
+export PLASMID_POST_TRAIN_COMPILE="${PLASMID_POST_TRAIN_COMPILE:-0}"
 export PLASMID_QUALIA=1
 export WANDB_MODE=disabled
 if [ -d "$HOME/tools/ncbi-blast-2.17.0+/bin" ]; then
