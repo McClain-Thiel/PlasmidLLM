@@ -336,8 +336,10 @@ class PlasmidLMModel(PlasmidLMPreTrainedModel):
         if attn_mask is not None:
             mask_pos = pos_idx.view(1, 1, 1, 1).expand(attn_mask.shape[0], 1, 1, 1)
             attn_mask.scatter_(3, mask_pos, 0.0)
-            active_mask = attn_mask[:, :, :, :kv_len] if kv_len is not None else attn_mask
+            use_slice = kv_len is not None and kv_len < attn_mask.shape[3]
+            active_mask = attn_mask[:, :, :, :kv_len] if use_slice else attn_mask
         else:
+            use_slice = kv_len is not None and kv_len < k_caches[0].shape[2]
             active_mask = None
 
         for i, layer in enumerate(self.layers):
@@ -362,10 +364,15 @@ class PlasmidLMModel(PlasmidLMPreTrainedModel):
             k_caches[i].scatter_(2, pos, k)
             v_caches[i].scatter_(2, pos, v)
 
-            k_view = k_caches[i][:, :, :kv_len, :] if kv_len is not None else k_caches[i]
-            v_view = v_caches[i][:, :, :kv_len, :] if kv_len is not None else v_caches[i]
+            k_view = k_caches[i][:, :, :kv_len, :] if use_slice else k_caches[i]
+            v_view = v_caches[i][:, :, :kv_len, :] if use_slice else v_caches[i]
 
             use_gqa = attn_mod.num_kv_heads != attn_mod.num_heads
+            if use_gqa and not q.is_cuda:
+                groups = attn_mod.num_heads // attn_mod.num_kv_heads
+                k_view = k_view.repeat_interleave(groups, dim=1)
+                v_view = v_view.repeat_interleave(groups, dim=1)
+                use_gqa = False
             attn = F.scaled_dot_product_attention(
                 q, k_view, v_view, attn_mask=active_mask, enable_gqa=use_gqa,
             )
@@ -770,6 +777,10 @@ class PlasmidLMForCausalLM(PlasmidLMPreTrainedModel, GenerationMixin):
             else:
                 static_attn_mask[:, :, :, :prefill_len] = 0.0
             pos_ids = torch.arange(prefill_len, max_seq_len, dtype=torch.long, device=device)
+            buckets = self._kv_buckets(max_seq_len)
+            bucket_idx = 0
+            while bucket_idx + 1 < len(buckets) and prefill_len >= buckets[bucket_idx]:
+                bucket_idx += 1
 
         finished = torch.zeros(B, dtype=torch.bool, device=device)
         eos_step = torch.full((B,), max_new_tokens - 1, dtype=torch.long, device=device)
@@ -794,18 +805,18 @@ class PlasmidLMForCausalLM(PlasmidLMPreTrainedModel, GenerationMixin):
             if step == max_new_tokens - 1 and not has_hooks:
                 break
 
+            cur_pos = prefill_len + step
+            if cur_pos >= buckets[bucket_idx]:
+                bucket_idx += 1
+
             if use_cuda_graph:
-                cur_pos = prefill_len + step
-                if cur_pos >= buckets[bucket_idx]:
-                    bucket_idx += 1
                 static_token.copy_(next_token)
                 graphs[buckets[bucket_idx]].replay()
                 logits = static_logits_out
             else:
-                cur_kv_len = prefill_len + step + 1
                 h = self.model.decode_one_token(
                     next_token, k_caches, v_caches, pos_ids[step : step + 1],
-                    attn_mask=static_attn_mask, kv_len=cur_kv_len,
+                    attn_mask=static_attn_mask, kv_len=buckets[bucket_idx],
                 )
                 logits = self.lm_head(h).squeeze(1)
 
