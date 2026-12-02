@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import os
 import time
 
 import torch
 from transformers import TrainerCallback
+
+log = logging.getLogger(__name__)
 
 
 class QualiaCampaignCallback(TrainerCallback):
@@ -24,6 +27,7 @@ class QualiaCampaignCallback(TrainerCallback):
         self.gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
         self.started = time.monotonic()
         self.nonfinite_logs = 0
+        self.written_rows = set()
 
     def on_log(self, args, state, control, logs=None, **kwargs):
         if not logs or not state.is_world_process_zero:
@@ -35,6 +39,9 @@ class QualiaCampaignCallback(TrainerCallback):
             self.nonfinite_logs = 0
         if self.nonfinite_logs >= 3:
             raise FloatingPointError("Three consecutive non-finite training loss logs")
+        row_key = ("validation" if "eval_loss" in logs else "train", int(state.global_step))
+        if row_key in self.written_rows:
+            return
 
         import qualia
 
@@ -96,4 +103,9 @@ class QualiaCampaignCallback(TrainerCallback):
                 )
                 await campaign_table.flush()
 
-        asyncio.run(write_rows())
+        try:
+            asyncio.run(write_rows())
+        except Exception as exc:
+            log.warning("Qualia logging failed for %s: %s", row_key, exc)
+        else:
+            self.written_rows.add(row_key)

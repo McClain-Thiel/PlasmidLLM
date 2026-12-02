@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import os
 
 import torch
+
+log = logging.getLogger(__name__)
 
 
 class QualiaGRPOTracker:
@@ -14,6 +17,7 @@ class QualiaGRPOTracker:
         self.run_id = os.path.basename(config.checkpoint_dir.rstrip("/"))
         self.gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
         self.nonfinite_losses = 0
+        self.written_rows = set()
 
     def log(self, metrics: dict[str, float], step: int, event: str = "train") -> None:
         loss = metrics.get("loss")
@@ -23,6 +27,9 @@ class QualiaGRPOTracker:
             self.nonfinite_losses = 0
         if self.nonfinite_losses >= 3:
             raise FloatingPointError("Three consecutive non-finite GRPO loss values")
+        row_key = (event, int(step))
+        if row_key in self.written_rows:
+            return
         import qualia
         row = {
             "run_id": self.run_id,
@@ -53,4 +60,9 @@ class QualiaGRPOTracker:
             await table.write([row], row_ids=[f"{self.run_id}:{event}:{step}"])
             await table.flush()
 
-        asyncio.run(write_row())
+        try:
+            asyncio.run(write_row())
+        except Exception as exc:
+            log.warning("Qualia logging failed for %s: %s", row_key, exc)
+        else:
+            self.written_rows.add(row_key)
