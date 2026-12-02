@@ -15,7 +15,7 @@ from plasmid_llm.models.hf_plasmid_lm import PlasmidLMForCausalLM
 
 CHECKPOINT = Path(os.environ.get(
     "PLASMID_PUBLISH_CHECKPOINT",
-    str(REPO / "checkpoints/grpo_v3_candidate_v3_s42/final"),
+    str(REPO / "checkpoints/grpo_v3_candidate_v3_s42/step_50"),
 ))
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 model = PlasmidLMForCausalLM.from_pretrained(
@@ -48,7 +48,7 @@ check_inputs = [
 ]
 expected_greedy = [serving.predict(**inputs) for inputs in check_inputs]
 
-validation_summary_path = REPO / "eval/runs/grpo_v3_candidate_final_scored/summary.json"
+validation_summary_path = REPO / "eval/runs/grpo_v3_candidate_step50_s42_campaign.json"
 validation_summary = (
     json.loads(validation_summary_path.read_text()) if validation_summary_path.exists() else {}
 )
