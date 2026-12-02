@@ -440,7 +440,10 @@ def main():
     )
 
     log.info("Starting training...")
-    result = trainer.train()
+    resume_checkpoint = os.environ.get("PLASMID_RESUME_FROM_CHECKPOINT") or None
+    if resume_checkpoint:
+        log.info(f"Resuming model and optimizer from {resume_checkpoint}")
+    result = trainer.train(resume_from_checkpoint=resume_checkpoint)
 
     # Save final model + tokenizer
     final_dir = config.output_dir / "final"
