@@ -26,7 +26,11 @@ class PretrainingConfig:
     hidden_size: int = 384
     num_hidden_layers: int = 10
     num_attention_heads: int = 8
+    num_key_value_heads: Optional[int] = None  # defaults to num_attention_heads (MHA)
     intermediate_size: int = 1536
+    mlp_type: str = "gelu"  # "gelu" or "swiglu"
+    attention_dropout: float = 0.0
+    hidden_dropout: float = 0.0
     max_seq_len: int = 4096
 
     # Tokenizer
@@ -130,7 +134,11 @@ class PretrainingConfig:
             "hidden_size": self.hidden_size,
             "num_hidden_layers": self.num_hidden_layers,
             "num_attention_heads": self.num_attention_heads,
+            "num_key_value_heads": self.num_key_value_heads or self.num_attention_heads,
             "intermediate_size": self.intermediate_size,
+            "mlp_type": self.mlp_type,
+            "attention_dropout": self.attention_dropout,
+            "hidden_dropout": self.hidden_dropout,
             # Tokenizer
             "tokenizer_type": self.tokenizer_type,
             "kmer_k": self.kmer_k,

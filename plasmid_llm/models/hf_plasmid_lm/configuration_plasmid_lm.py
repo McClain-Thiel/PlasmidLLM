@@ -12,8 +12,12 @@ class PlasmidLMConfig(PretrainedConfig):
         hidden_size: int = 384,
         num_hidden_layers: int = 10,
         num_attention_heads: int = 8,
+        num_key_value_heads: int | None = None,
         intermediate_size: int = 1536,
         hidden_act: str = "gelu",
+        mlp_type: str = "gelu",
+        attention_dropout: float = 0.0,
+        hidden_dropout: float = 0.0,
         rms_norm_eps: float = 1e-5,
         max_position_embeddings: int = 16384,
         rope_theta: float = 10000.0,
@@ -33,8 +37,21 @@ class PlasmidLMConfig(PretrainedConfig):
         self.hidden_size = hidden_size
         self.num_hidden_layers = num_hidden_layers
         self.num_attention_heads = num_attention_heads
+        self.num_key_value_heads = (
+            num_key_value_heads if num_key_value_heads is not None else num_attention_heads
+        )
+        if num_attention_heads % self.num_key_value_heads != 0:
+            raise ValueError(
+                f"num_attention_heads ({num_attention_heads}) must be divisible by "
+                f"num_key_value_heads ({self.num_key_value_heads})"
+            )
+        if mlp_type not in {"gelu", "swiglu"}:
+            raise ValueError(f"Unsupported mlp_type: {mlp_type!r} (expected 'gelu' or 'swiglu')")
         self.intermediate_size = intermediate_size
         self.hidden_act = hidden_act
+        self.mlp_type = mlp_type
+        self.attention_dropout = attention_dropout
+        self.hidden_dropout = hidden_dropout
         self.rms_norm_eps = rms_norm_eps
         self.max_position_embeddings = max_position_embeddings
         self.rope_theta = rope_theta

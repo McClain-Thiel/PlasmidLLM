@@ -35,11 +35,14 @@ class PlasmidLMAttention(nn.Module):
     def __init__(self, config: PlasmidLMConfig):
         super().__init__()
         self.num_heads = config.num_attention_heads
+        self.num_kv_heads = getattr(config, "num_key_value_heads", None) or config.num_attention_heads
         self.head_dim = config.hidden_size // config.num_attention_heads
-        self.q_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        self.k_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        self.v_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        self.o_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+        self.attn_dropout = float(getattr(config, "attention_dropout", 0.0))
+        self.hidden_dropout = float(getattr(config, "hidden_dropout", 0.0))
+        self.q_proj = nn.Linear(config.hidden_size, self.num_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=False)
 
     def forward(
         self,
@@ -52,8 +55,8 @@ class PlasmidLMAttention(nn.Module):
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         B, S, _ = hidden_states.shape
         q = self.q_proj(hidden_states).view(B, S, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(hidden_states).view(B, S, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(hidden_states).view(B, S, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(hidden_states).view(B, S, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(hidden_states).view(B, S, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
         dtype = q.dtype
         q = _apply_rope(q, rope_cos, rope_sin, offset=position_offset).to(dtype)
@@ -64,13 +67,21 @@ class PlasmidLMAttention(nn.Module):
             v = torch.cat([past_key_value[1], v], dim=2)
         new_kv = (k, v)
 
+        dropout_p = self.attn_dropout if self.training else 0.0
+        use_gqa = self.num_kv_heads != self.num_heads
         if attention_mask is not None:
-            attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask)
+            attn = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attention_mask, dropout_p=dropout_p, enable_gqa=use_gqa,
+            )
         else:
             use_causal = past_key_value is None
-            attn = F.scaled_dot_product_attention(q, k, v, is_causal=use_causal)
-        out = attn.transpose(1, 2).reshape(B, S, -1)
-        return self.o_proj(out), new_kv
+            attn = F.scaled_dot_product_attention(
+                q, k, v, is_causal=use_causal, dropout_p=dropout_p, enable_gqa=use_gqa,
+            )
+        out = self.o_proj(attn.transpose(1, 2).reshape(B, S, -1))
+        if self.hidden_dropout > 0.0 and self.training:
+            out = F.dropout(out, p=self.hidden_dropout, training=True)
+        return out, new_kv
 
 
 class PlasmidLMMLP(nn.Module):
@@ -79,9 +90,30 @@ class PlasmidLMMLP(nn.Module):
         self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
         self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
         self.act = nn.GELU()
+        self.hidden_dropout = float(getattr(config, "hidden_dropout", 0.0))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(self.act(self.up_proj(x)))
+        out = self.down_proj(self.act(self.up_proj(x)))
+        if self.hidden_dropout > 0.0 and self.training:
+            out = F.dropout(out, p=self.hidden_dropout, training=True)
+        return out
+
+
+class PlasmidLMSwiGLUMLP(nn.Module):
+    """Gated SiLU (SwiGLU) FFN for improved capacity per FLOP when scaling."""
+
+    def __init__(self, config: PlasmidLMConfig):
+        super().__init__()
+        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
+        self.hidden_dropout = float(getattr(config, "hidden_dropout", 0.0))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        if self.hidden_dropout > 0.0 and self.training:
+            out = F.dropout(out, p=self.hidden_dropout, training=True)
+        return out
 
 
 class PlasmidLMDecoderLayer(nn.Module):
@@ -93,6 +125,8 @@ class PlasmidLMDecoderLayer(nn.Module):
         self.use_moe = config.use_moe
         if self.use_moe:
             self.moe = PlasmidLMSparseMoE(config)
+        elif getattr(config, "mlp_type", "gelu") == "swiglu":
+            self.mlp = PlasmidLMSwiGLUMLP(config)
         else:
             self.mlp = PlasmidLMMLP(config)
 
@@ -266,21 +300,27 @@ class PlasmidLMModel(PlasmidLMPreTrainedModel):
         rope_cos_slice: Optional[torch.Tensor] = None,
         rope_sin_slice: Optional[torch.Tensor] = None,
         attn_mask: Optional[torch.Tensor] = None,
+        kv_len: Optional[int] = None,
     ) -> torch.Tensor:
         """Decode a single token for CUDA graph capture or static KV cache replay.
 
-        All arguments are tensors (no Python objects) to enable graph capture.
-        The KV cache and attention mask are updated in-place via scatter.
+        All arguments are tensors (except optional static ``kv_len`` bucket slice)
+        to enable graph capture. The KV cache and attention mask are updated
+        in-place via scatter.
 
         Args:
             token_ids: (B, 1) token IDs.
-            k_caches: List of (B, H, max_seq_len, D) pre-allocated key caches.
-            v_caches: List of (B, H, max_seq_len, D) pre-allocated value caches.
+            k_caches: List of (B, H_kv, max_seq_len, D) pre-allocated key caches.
+            v_caches: List of (B, H_kv, max_seq_len, D) pre-allocated value caches.
             cache_pos: (1,) or scalar tensor — current write position in cache.
             rope_cos_slice: Optional (1, 1, 1, D//2) RoPE cos for current position.
             rope_sin_slice: Optional (1, 1, 1, D//2) RoPE sin for current position.
             attn_mask: (B, 1, 1, max_seq_len) or (1, 1, 1, max_seq_len) mask with
                 0=attend, large-negative=ignore.
+            kv_len: Optional active KV prefix length (<= max_seq_len). When set,
+                SDPA only reads ``k_caches[i][:, :, :kv_len, :]`` and
+                ``attn_mask[:, :, :, :kv_len]``, cutting memory bandwidth on
+                short/intermediate decode steps.
 
         Returns:
             hidden_states: (B, 1, H) output hidden states.
@@ -296,14 +336,18 @@ class PlasmidLMModel(PlasmidLMPreTrainedModel):
         if attn_mask is not None:
             mask_pos = pos_idx.view(1, 1, 1, 1).expand(attn_mask.shape[0], 1, 1, 1)
             attn_mask.scatter_(3, mask_pos, 0.0)
+            active_mask = attn_mask[:, :, :, :kv_len] if kv_len is not None else attn_mask
+        else:
+            active_mask = None
 
         for i, layer in enumerate(self.layers):
             residual = hidden_states
             hidden_states = layer.input_layernorm(hidden_states)
 
-            q = layer.self_attn.q_proj(hidden_states).view(B, 1, layer.self_attn.num_heads, layer.self_attn.head_dim).transpose(1, 2)
-            k = layer.self_attn.k_proj(hidden_states).view(B, 1, layer.self_attn.num_heads, layer.self_attn.head_dim).transpose(1, 2)
-            v = layer.self_attn.v_proj(hidden_states).view(B, 1, layer.self_attn.num_heads, layer.self_attn.head_dim).transpose(1, 2)
+            attn_mod = layer.self_attn
+            q = attn_mod.q_proj(hidden_states).view(B, 1, attn_mod.num_heads, attn_mod.head_dim).transpose(1, 2)
+            k = attn_mod.k_proj(hidden_states).view(B, 1, attn_mod.num_kv_heads, attn_mod.head_dim).transpose(1, 2)
+            v = attn_mod.v_proj(hidden_states).view(B, 1, attn_mod.num_kv_heads, attn_mod.head_dim).transpose(1, 2)
 
             dtype = q.dtype
             q1, q2 = q[..., ::2], q[..., 1::2]
@@ -314,13 +358,18 @@ class PlasmidLMModel(PlasmidLMPreTrainedModel):
                              k1 * rope_sin_slice + k2 * rope_cos_slice], dim=-1).flatten(-2).to(dtype)
 
             # Write new K/V into static cache at cache_pos (in-place)
-            pos = pos_idx.view(1, 1, 1, 1).expand(B, layer.self_attn.num_heads, 1, layer.self_attn.head_dim)
+            pos = pos_idx.view(1, 1, 1, 1).expand(B, attn_mod.num_kv_heads, 1, attn_mod.head_dim)
             k_caches[i].scatter_(2, pos, k)
             v_caches[i].scatter_(2, pos, v)
 
-            # Attend with mask to avoid attending to left-padding or unused cache positions
-            attn = F.scaled_dot_product_attention(q, k_caches[i], v_caches[i], attn_mask=attn_mask)
-            attn_out = layer.self_attn.o_proj(attn.transpose(1, 2).reshape(B, 1, -1))
+            k_view = k_caches[i][:, :, :kv_len, :] if kv_len is not None else k_caches[i]
+            v_view = v_caches[i][:, :, :kv_len, :] if kv_len is not None else v_caches[i]
+
+            use_gqa = attn_mod.num_kv_heads != attn_mod.num_heads
+            attn = F.scaled_dot_product_attention(
+                q, k_view, v_view, attn_mask=active_mask, enable_gqa=use_gqa,
+            )
+            attn_out = attn_mod.o_proj(attn.transpose(1, 2).reshape(B, 1, -1))
             hidden_states = residual + attn_out
 
             residual = hidden_states
@@ -343,8 +392,13 @@ class PlasmidLMForCausalLM(PlasmidLMPreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.model = PlasmidLMModel(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self._decode_cache: dict[tuple, dict] = {}
 
         self.post_init()
+
+    def clear_decode_cache(self) -> None:
+        """Release cached static KV buffers and CUDA decode graphs."""
+        self._decode_cache.clear()
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -448,12 +502,14 @@ class PlasmidLMForCausalLM(PlasmidLMPreTrainedModel, GenerationMixin):
         top_p: float,
     ) -> torch.Tensor:
         """Sample next token from raw logits with optional top-k and top-p filtering."""
+        if top_k == 1 or temperature <= 0.0:
+            return logits.argmax(dim=-1, keepdim=True)
         scaled = logits / max(temperature, 1e-7)
         if top_k > 0:
             k = min(top_k, scaled.size(-1))
             topk_vals, _ = torch.topk(scaled, k)
             scaled = scaled.masked_fill(scaled < topk_vals[:, [-1]], float("-inf"))
-        if top_p > 0.0:
+        if 0.0 < top_p < 1.0:
             sorted_logits, sorted_indices = torch.sort(scaled, descending=True)
             probs_sorted = F.softmax(sorted_logits, dim=-1)
             cumulative_probs = torch.cumsum(probs_sorted, dim=-1)
@@ -462,6 +518,107 @@ class PlasmidLMForCausalLM(PlasmidLMPreTrainedModel, GenerationMixin):
             scaled = sorted_logits.scatter(1, sorted_indices, sorted_logits)
         probs = F.softmax(scaled, dim=-1)
         return torch.multinomial(probs, 1)
+
+    @staticmethod
+    def _kv_buckets(max_seq_len: int) -> list[int]:
+        """Progressive KV attention buckets to avoid scanning unused cache slots."""
+        buckets = [b for b in (512, 1024, 2048, 4096, 8192, 16384) if b < max_seq_len]
+        buckets.append(max_seq_len)
+        return buckets
+
+    def _get_or_build_cuda_decode_state(
+        self,
+        batch_size: int,
+        max_seq_len: int,
+        cache_dtype: torch.dtype,
+        logits_dtype: torch.dtype,
+        vocab_size: int,
+        device: torch.device,
+        ac_enabled: bool,
+        ac_dtype: torch.dtype,
+    ) -> dict:
+        """Return persistent static KV buffers + bucketed CUDA graphs for (B, max_seq_len).
+
+        Reuses buffers and captured graphs across repeated generate_simple() calls
+        (e.g. consecutive GRPO steps) as long as parameter storage pointers remain
+        unchanged (in-place optimizer steps preserve data_ptr).
+        """
+        num_layers = self.config.num_hidden_layers
+        num_kv_heads = getattr(self.config, "num_key_value_heads", None) or self.config.num_attention_heads
+        head_dim = self.config.hidden_size // self.config.num_attention_heads
+        weight_sig = (
+            self.model.embed_tokens.weight.data_ptr(),
+            self.lm_head.weight.data_ptr(),
+            self.model.rope_cos.data_ptr(),
+        )
+        key = (batch_size, max_seq_len, cache_dtype, logits_dtype, device, ac_enabled, ac_dtype)
+        state = self._decode_cache.get(key)
+        if state is not None and state["weight_sig"] == weight_sig:
+            return state
+
+        # Keep cache bounded so varying batch/length shapes don't accumulate VRAM.
+        if len(self._decode_cache) >= 2:
+            self._decode_cache.clear()
+
+        k_caches = [
+            torch.zeros(batch_size, num_kv_heads, max_seq_len, head_dim, device=device, dtype=cache_dtype)
+            for _ in range(num_layers)
+        ]
+        v_caches = [
+            torch.zeros(batch_size, num_kv_heads, max_seq_len, head_dim, device=device, dtype=cache_dtype)
+            for _ in range(num_layers)
+        ]
+        mask_val = torch.finfo(cache_dtype).min
+        static_attn_mask = torch.full(
+            (batch_size, 1, 1, max_seq_len), mask_val, device=device, dtype=cache_dtype,
+        )
+        static_token = torch.zeros((batch_size, 1), dtype=torch.long, device=device)
+        static_cache_pos = torch.zeros((1,), dtype=torch.long, device=device)
+        static_logits_out = torch.zeros((batch_size, vocab_size), device=device, dtype=logits_dtype)
+
+        buckets = self._kv_buckets(max_seq_len)
+        graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s), torch.amp.autocast("cuda", enabled=ac_enabled, dtype=ac_dtype):
+            for bucket_len in buckets:
+                for _ in range(2):
+                    static_cache_pos.fill_(0)
+                    h = self.model.decode_one_token(
+                        static_token, k_caches, v_caches, static_cache_pos,
+                        attn_mask=static_attn_mask, kv_len=bucket_len,
+                    )
+                    static_logits_out.copy_(self.lm_head(h).squeeze(1))
+                    static_cache_pos.add_(1)
+        torch.cuda.current_stream().wait_stream(s)
+
+        for bucket_len in buckets:
+            static_attn_mask.fill_(mask_val)
+            static_cache_pos.fill_(0)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=s), torch.amp.autocast("cuda", enabled=ac_enabled, dtype=ac_dtype):
+                h = self.model.decode_one_token(
+                    static_token, k_caches, v_caches, static_cache_pos,
+                    attn_mask=static_attn_mask, kv_len=bucket_len,
+                )
+                static_logits_out.copy_(self.lm_head(h).squeeze(1))
+                static_cache_pos.add_(1)
+            graphs[bucket_len] = g
+        torch.cuda.current_stream().wait_stream(s)
+
+        state = {
+            "weight_sig": weight_sig,
+            "k_caches": k_caches,
+            "v_caches": v_caches,
+            "static_attn_mask": static_attn_mask,
+            "static_token": static_token,
+            "static_cache_pos": static_cache_pos,
+            "static_logits_out": static_logits_out,
+            "buckets": buckets,
+            "graphs": graphs,
+        }
+        self._decode_cache[key] = state
+        return state
 
     @torch.inference_mode()
     def generate_simple(
@@ -476,7 +633,7 @@ class PlasmidLMForCausalLM(PlasmidLMPreTrainedModel, GenerationMixin):
         pad_token_id: Optional[int] = None,
         use_static_cache: bool = True,
     ) -> torch.Tensor:
-        """Fast autoregressive generation with static KV cache, CUDA graphs, and left-padding support.
+        """Fast autoregressive generation with static KV cache, bucketed CUDA graphs, and left-padding support.
 
         Args:
             input_ids: (B, S) token IDs, left-padded if batched.
@@ -487,7 +644,7 @@ class PlasmidLMForCausalLM(PlasmidLMPreTrainedModel, GenerationMixin):
             attention_mask: (B, S) mask with 1=real, 0=pad. Required for left-padded inputs.
             eos_token_id: If set, stop each sequence when this token is generated.
             pad_token_id: Token to fill finished sequences with. Defaults to eos_token_id.
-            use_static_cache: Use pre-allocated static KV cache and CUDA graph replay when on CUDA.
+            use_static_cache: Use pre-allocated static KV cache and persistent bucketed CUDA graphs when on CUDA.
         """
         if max_new_tokens <= 0:
             return input_ids
@@ -543,31 +700,9 @@ class PlasmidLMForCausalLM(PlasmidLMPreTrainedModel, GenerationMixin):
         logits = self.lm_head(hidden_states[:, -1:, :]).squeeze(1)
 
         cache_dtype = kv_list[0][0].dtype
-        num_heads = self.config.num_attention_heads
+        num_kv_heads = getattr(self.config, "num_key_value_heads", None) or self.config.num_attention_heads
         num_layers = self.config.num_hidden_layers
-
-        k_caches = [
-            torch.zeros(B, num_heads, max_seq_len, head_dim, device=device, dtype=cache_dtype)
-            for _ in range(num_layers)
-        ]
-        v_caches = [
-            torch.zeros(B, num_heads, max_seq_len, head_dim, device=device, dtype=cache_dtype)
-            for _ in range(num_layers)
-        ]
-        for i, (k, v) in enumerate(kv_list):
-            k_caches[i][:, :, :prefill_len, :] = k
-            v_caches[i][:, :, :prefill_len, :] = v
-
         mask_val = torch.finfo(cache_dtype).min
-        static_attn_mask = torch.full(
-            (B, 1, 1, max_seq_len), mask_val, device=device, dtype=cache_dtype,
-        )
-        if attention_mask is not None:
-            static_attn_mask[:, 0, 0, :prefill_len] = torch.where(
-                attention_mask.bool(), 0.0, mask_val,
-            )
-        else:
-            static_attn_mask[:, :, :, :prefill_len] = 0.0
 
         use_cuda_graph = (
             input_ids.is_cuda
@@ -575,43 +710,70 @@ class PlasmidLMForCausalLM(PlasmidLMPreTrainedModel, GenerationMixin):
             and not self.lm_head._forward_hooks
         )
         if use_cuda_graph:
-            static_token = torch.zeros((B, 1), dtype=torch.long, device=device)
-            static_cache_pos = torch.full((1,), prefill_len, dtype=torch.long, device=device)
-            static_logits_out = torch.zeros((B, logits.shape[-1]), device=device, dtype=logits.dtype)
+            # Round cache capacity up to 128-token multiple so nearby prompt lengths share one graph.
+            cap_len = ((max_seq_len + 127) // 128) * 128
             ac_enabled = torch.is_autocast_enabled("cuda")
             ac_dtype = torch.get_autocast_dtype("cuda")
+            state = self._get_or_build_cuda_decode_state(
+                batch_size=B,
+                max_seq_len=cap_len,
+                cache_dtype=cache_dtype,
+                logits_dtype=logits.dtype,
+                vocab_size=logits.shape[-1],
+                device=device,
+                ac_enabled=ac_enabled,
+                ac_dtype=ac_dtype,
+            )
+            k_caches = state["k_caches"]
+            v_caches = state["v_caches"]
+            static_attn_mask = state["static_attn_mask"]
+            static_token = state["static_token"]
+            static_cache_pos = state["static_cache_pos"]
+            static_logits_out = state["static_logits_out"]
+            buckets = state["buckets"]
+            graphs = state["graphs"]
 
-            s = torch.cuda.Stream()
-            s.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(s), torch.amp.autocast("cuda", enabled=ac_enabled, dtype=ac_dtype):
-                for _ in range(3):
-                    static_cache_pos.fill_(prefill_len)
-                    h = self.model.decode_one_token(
-                        static_token, k_caches, v_caches, static_cache_pos,
-                        attn_mask=static_attn_mask,
-                    )
-                    static_logits_out.copy_(self.lm_head(h).squeeze(1))
-                    static_cache_pos.add_(1)
-            torch.cuda.current_stream().wait_stream(s)
-
-            # Capture one-step decode graph; keep prefill_len.. clean for real decode.
-            static_attn_mask[:, :, :, prefill_len:] = mask_val
-            static_cache_pos.fill_(prefill_len)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=s), torch.amp.autocast("cuda", enabled=ac_enabled, dtype=ac_dtype):
-                h = self.model.decode_one_token(
-                    static_token, k_caches, v_caches, static_cache_pos,
-                    attn_mask=static_attn_mask,
+            for i, (k, v) in enumerate(kv_list):
+                k_caches[i][:, :, :prefill_len, :].copy_(k)
+                v_caches[i][:, :, :prefill_len, :].copy_(v)
+            static_attn_mask.fill_(mask_val)
+            if attention_mask is not None:
+                static_attn_mask[:, 0, 0, :prefill_len] = torch.where(
+                    attention_mask.bool(), 0.0, mask_val,
                 )
-                static_logits_out.copy_(self.lm_head(h).squeeze(1))
-                static_cache_pos.add_(1)
-            torch.cuda.current_stream().wait_stream(s)
-            static_attn_mask[:, :, :, prefill_len:] = mask_val
+            else:
+                static_attn_mask[:, :, :, :prefill_len] = 0.0
             static_cache_pos.fill_(prefill_len)
+            bucket_idx = 0
+            while bucket_idx + 1 < len(buckets) and prefill_len >= buckets[bucket_idx]:
+                bucket_idx += 1
+        else:
+            k_caches = [
+                torch.zeros(B, num_kv_heads, max_seq_len, head_dim, device=device, dtype=cache_dtype)
+                for _ in range(num_layers)
+            ]
+            v_caches = [
+                torch.zeros(B, num_kv_heads, max_seq_len, head_dim, device=device, dtype=cache_dtype)
+                for _ in range(num_layers)
+            ]
+            for i, (k, v) in enumerate(kv_list):
+                k_caches[i][:, :, :prefill_len, :] = k
+                v_caches[i][:, :, :prefill_len, :] = v
+
+            static_attn_mask = torch.full(
+                (B, 1, 1, max_seq_len), mask_val, device=device, dtype=cache_dtype,
+            )
+            if attention_mask is not None:
+                static_attn_mask[:, 0, 0, :prefill_len] = torch.where(
+                    attention_mask.bool(), 0.0, mask_val,
+                )
+            else:
+                static_attn_mask[:, :, :, :prefill_len] = 0.0
+            pos_ids = torch.arange(prefill_len, max_seq_len, dtype=torch.long, device=device)
 
         finished = torch.zeros(B, dtype=torch.bool, device=device)
+        eos_step = torch.full((B,), max_new_tokens - 1, dtype=torch.long, device=device)
         generated_tokens = []
-        active_flags = []
         has_hooks = bool(self.lm_head._forward_hooks)
 
         for step in range(max_new_tokens):
@@ -620,8 +782,9 @@ class PlasmidLMForCausalLM(PlasmidLMPreTrainedModel, GenerationMixin):
             generated_tokens.append(next_token)
 
             if eos_token_id is not None:
-                active_flags.append(~finished.all())
-                finished = finished | (next_token.squeeze(1) == eos_token_id)
+                newly_finished = (~finished) & (next_token.squeeze(1) == eos_token_id)
+                eos_step = torch.where(newly_finished, step, eos_step)
+                finished = finished | newly_finished
                 if use_cuda_graph:
                     if (step + 1) % 64 == 0 and bool(finished.all()):
                         break
@@ -632,18 +795,22 @@ class PlasmidLMForCausalLM(PlasmidLMPreTrainedModel, GenerationMixin):
                 break
 
             if use_cuda_graph:
+                cur_pos = prefill_len + step
+                if cur_pos >= buckets[bucket_idx]:
+                    bucket_idx += 1
                 static_token.copy_(next_token)
-                graph.replay()
+                graphs[buckets[bucket_idx]].replay()
                 logits = static_logits_out
             else:
-                cache_pos = torch.tensor([prefill_len + step], dtype=torch.long, device=device)
+                cur_kv_len = prefill_len + step + 1
                 h = self.model.decode_one_token(
-                    next_token, k_caches, v_caches, cache_pos, attn_mask=static_attn_mask,
+                    next_token, k_caches, v_caches, pos_ids[step : step + 1],
+                    attn_mask=static_attn_mask, kv_len=cur_kv_len,
                 )
                 logits = self.lm_head(h).squeeze(1)
 
-        if eos_token_id is not None and active_flags:
-            n_keep = int(torch.stack(active_flags).long().sum().item())
+        if eos_token_id is not None and generated_tokens and bool(finished.all()):
+            n_keep = int(eos_step.max().item()) + 1
             generated_tokens = generated_tokens[:n_keep]
 
         if generated_tokens:
