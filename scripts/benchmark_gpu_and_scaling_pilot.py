@@ -1,4 +1,4 @@
-"""NVIDIA GPU benchmark: (1) fast-inference decode throughput and (2) 19.3M vs 61M scaling pilot.
+"""NVIDIA GPU benchmark: (1) fast-inference decode throughput and (2) 19.3M vs 52M scaling pilot.
 
 Designed to run either locally on a CUDA GPU or remotely via Hugging Face Jobs
 with hf://buckets/McClain/PlasmidRL mounted at /data.
@@ -130,7 +130,7 @@ def benchmark_inference() -> list[dict]:
             mlp_type="gelu", max_position_embeddings=16384,
             pad_token_id=3, bos_token_id=0, eos_token_id=1,
         ),
-        "61m_gqa_swiglu": PlasmidLMConfig(
+        "52m_gqa_swiglu": PlasmidLMConfig(
             vocab_size=4208, hidden_size=576, num_hidden_layers=14,
             num_attention_heads=9, num_key_value_heads=3, intermediate_size=1536,
             mlp_type="swiglu", max_position_embeddings=16384,
@@ -242,7 +242,7 @@ def run_scaling_pilot(split_dir: Path, special_tokens_path: Path, steps: int = 4
             3e-4,
         ),
         (
-            "61m_gqa_swiglu",
+            "52m_gqa_swiglu",
             PlasmidLMConfig(
                 vocab_size=padded_vocab, hidden_size=576, num_hidden_layers=14,
                 num_attention_heads=9, num_key_value_heads=3, intermediate_size=1536,

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -246,9 +247,15 @@ def _run(cfg: PostTrainingConfig) -> None:
         )
 
     # ── Training loop ──────────────────────────────────────────────────────
+    qualia_tracker = None
+    if os.environ.get("PLASMID_QUALIA") == "1":
+        from post_training.qualia_logging import QualiaGRPOTracker
+        qualia_tracker = QualiaGRPOTracker(cfg)
     for step in range(1, cfg.steps + 1):
         batch = next(prompt_iter)
         metrics = algo.step(actors, batch, scorer)
+        if qualia_tracker is not None:
+            qualia_tracker.log(metrics, step)
 
         log.info(
             "step=%d  loss=%.4f  reward=%.3f  kl=%.4f  grad_norm=%.4f  lr=%.2e  [total=%.1fs]",
@@ -269,7 +276,9 @@ def _run(cfg: PostTrainingConfig) -> None:
 
         if eval_prompts and cfg.eval_every and step % cfg.eval_every == 0:
             batch = eval_rng.sample(eval_prompts, min(cfg.eval_batch_size, len(eval_prompts)))
-            _run_eval(actors, batch, scorer, cfg.generation_kwargs(), algo.num_generations, step)
+            eval_metrics = _run_eval(actors, batch, scorer, cfg.generation_kwargs(), algo.num_generations, step)
+            if qualia_tracker is not None:
+                qualia_tracker.log(eval_metrics, step, event="eval")
 
     # ── Final checkpoint ───────────────────────────────────────────────────
     final = f"{cfg.checkpoint_dir}/final"

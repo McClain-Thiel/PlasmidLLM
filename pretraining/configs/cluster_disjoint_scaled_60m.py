@@ -1,4 +1,4 @@
-"""Scaled ~61M GQA+SwiGLU kmer6 pretraining on the audited cluster_v3 split."""
+"""Scaled ~52M GQA+SwiGLU kmer6 pretraining on the audited cluster_v3 split."""
 
 import json
 import os
@@ -17,7 +17,7 @@ for name in ("train", "validation", "test"):
         raise ValueError(f"Audit does not match {name} data")
 
 seed = int(os.environ.get("PLASMID_SEED", "42"))
-name = f"{os.environ['PLASMID_RUN_ID']}_scaled60m_s{seed}"
+name = f"{os.environ['PLASMID_RUN_ID']}_scaled52m_s{seed}"
 microbatch = int(os.environ.get("PLASMID_PRETRAIN_MICROBATCH", "8"))
 if microbatch < 1 or 64 % microbatch:
     raise ValueError("Pretraining microbatch must divide the fixed batch of 64")
@@ -29,7 +29,7 @@ config = PretrainingConfig(
     tokenizer_type="kmer",
     kmer_k=6,
     kmer_stride=3,
-    # ~61M params: 3.15x baseline capacity with 3x smaller KV cache ratio (GQA 9:3)
+    # ~52M params: 3.15x baseline capacity with 3x smaller KV cache ratio (GQA 9:3)
     hidden_size=576,
     num_hidden_layers=14,
     num_attention_heads=9,

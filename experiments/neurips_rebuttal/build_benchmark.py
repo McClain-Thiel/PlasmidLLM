@@ -88,12 +88,15 @@ def render(tokens: set[str]) -> str:
 
 def build_cluster_panel(
     split_dir: Path, output: Path, n: int = 1000, minority_n: int = 100, seed: int = 42,
+    partition: str = "test",
 ) -> dict:
     """Freeze separate overall/minority panels without selecting on model outcomes."""
     from pretraining.build_cluster_split import MINORITY_TOKENS, sha256_file
 
     if min(n, minority_n) < 1:
         raise ValueError("Panel limits must be positive")
+    if partition not in {"validation", "test"}:
+        raise ValueError("Benchmark panels must use the validation or test partition")
     report_path = output.with_suffix(".manifest.json")
     if output.exists() or report_path.exists():
         raise FileExistsError(f"Panel output already exists: {output} or {report_path}")
@@ -101,19 +104,19 @@ def build_cluster_panel(
     audit = json.loads(audit_path.read_text())
     if audit["passed"] is not True:
         raise ValueError("Cluster partition audit did not pass")
-    for partition in ("train", "validation", "test"):
-        if sha256_file(split_dir / f"{partition}.parquet") != audit["partition_sha256"][partition]:
-            raise ValueError(f"Audit does not match {partition} data")
-    rows = pd.read_parquet(split_dir / "test.parquet")
+    for split_name in ("train", "validation", "test"):
+        if sha256_file(split_dir / f"{split_name}.parquet") != audit["partition_sha256"][split_name]:
+            raise ValueError(f"Audit does not match {split_name} data")
+    rows = pd.read_parquet(split_dir / f"{partition}.parquet")
     required = {"cluster_id", "sequence_id", "plasmid_id", "prompt", "sequence"}
     if not required <= set(rows):
-        raise ValueError(f"Test partition lacks columns: {sorted(required - set(rows))}")
+        raise ValueError(f"{partition.capitalize()} partition lacks columns: {sorted(required - set(rows))}")
     if rows[list(required)].isna().any().any():
-        raise ValueError("Test partition contains missing identifiers, prompts or sequences")
+        raise ValueError(f"{partition.capitalize()} partition contains missing identifiers, prompts or sequences")
     rows["n_hard_tokens"] = rows.prompt.map(lambda p: len(set(TOKEN_RE.findall(p))))
     rows = rows[rows.n_hard_tokens > 0].copy()
     if rows.empty:
-        raise ValueError("No hard-token requests in the test partition")
+        raise ValueError(f"No hard-token requests in the {partition} partition")
     rows["plasmid_id"] = rows.plasmid_id.astype(str)
     rows["n_prompt_tokens"] = rows.prompt.map(lambda p: len(set(re.findall(r"<[^>]+>", p))))
     # Multiple prompt subsets must not turn the same source into extra evaluation units.
@@ -150,7 +153,7 @@ def build_cluster_panel(
     with output.open("xb") as f:
         panel.to_parquet(f, index=False)
     report = dict(
-        seed=seed, rows=len(panel), source_clusters=panel.cluster_id.nunique(),
+        seed=seed, partition=partition, rows=len(panel), source_clusters=panel.cluster_id.nunique(),
         main_clusters=len(main), main_requested_clusters=n, minority_panels=counts,
         selection="One full prompt per sequence; hash-selected example per cluster in each panel",
         aggregation="Report main and minority panels separately; bootstrap source clusters",
@@ -164,7 +167,8 @@ def build_cluster_panel(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--cluster-split", type=Path, help="Audited split; use its test partition")
+    ap.add_argument("--cluster-split", type=Path, help="Audited cluster_v3 split")
+    ap.add_argument("--partition", choices=("validation", "test"), default="test")
     ap.add_argument("--minority-n", type=int, default=100)
     ap.add_argument("--plannotate", type=Path)
     ap.add_argument("--metadata", type=Path)
@@ -188,7 +192,7 @@ def main() -> None:
         if any(path is not None for path in legacy_inputs):
             ap.error("--cluster-split cannot be combined with source-ID benchmark inputs")
         print(json.dumps(build_cluster_panel(
-            args.cluster_split, args.out, args.n, args.minority_n, args.seed,
+            args.cluster_split, args.out, args.n, args.minority_n, args.seed, args.partition,
         ), indent=2))
         return
     if any(path is None for path in legacy_inputs):

@@ -405,6 +405,9 @@ def main():
         PerplexityCallback(),
         CheckpointEnrichCallback(),
     ]
+    if os.environ.get("PLASMID_QUALIA") == "1":
+        from pretraining.qualia_callback import QualiaCampaignCallback
+        callbacks.append(QualiaCampaignCallback(config, val_ds, model))
     if config.early_stopping_patience is not None:
         callbacks.append(EarlyStoppingCallback(
             early_stopping_patience=config.early_stopping_patience,
@@ -421,6 +424,9 @@ def main():
         sampler_kwargs["sampling_weights"] = minority_sampling_weights(
             train_ds.prompts, config.minority_target_fraction, config.minority_max_weight,
         )
+    if os.environ.get("PLASMID_DYNAMIC_TRIM") == "1":
+        from pretraining.collators import right_trim_collator
+        sampler_kwargs["data_collator"] = right_trim_collator
     trainer = trainer_class(
         model=model,
         args=training_args,
