@@ -39,6 +39,8 @@ class GRPOAlgorithm(Algorithm):
         length_penalty_per_kb: float = 0.0,
         length_soft_max: float = 8000.0,
         length_penalty_cap: float = 0.15,
+        eos_penalty: float = 0.0,
+        length_norm_mode: str = "per_seq",
     ):
         self.kl_coef = kl_coef
         self.cliprange = cliprange
@@ -50,6 +52,8 @@ class GRPOAlgorithm(Algorithm):
         self.length_penalty_per_kb = length_penalty_per_kb
         self.length_soft_max = length_soft_max
         self.length_penalty_cap = length_penalty_cap
+        self.eos_penalty = eos_penalty
+        self.length_norm_mode = length_norm_mode
         self._global_step = 0
 
     def compute_advantages(
@@ -119,7 +123,9 @@ class GRPOAlgorithm(Algorithm):
         with timer("scoring") as t_score:
             rewards = scorer.score(all_prompts, all_completions)
 
-        # ── Apply length penalty (if enabled) ─────────────────────────────
+        # ── Apply length & EOS penalties (if enabled) ─────────────────────
+        has_eos_flags = ["<EOS>" in text for text in all_completions]
+        has_eos_rate = sum(has_eos_flags) / max(len(has_eos_flags), 1)
         if self.length_penalty_per_kb > 0:
             penalties = torch.tensor([
                 min(max(0.0, (cl - self.length_soft_max) / 1000.0) * self.length_penalty_per_kb,
@@ -127,32 +133,45 @@ class GRPOAlgorithm(Algorithm):
                 for cl in comp_lengths
             ], dtype=rewards.dtype, device=rewards.device)
             rewards = (rewards - penalties).clamp(min=0.0)
+        if self.eos_penalty > 0:
+            eos_penalties = torch.tensor(
+                [0.0 if ok else self.eos_penalty for ok in has_eos_flags],
+                dtype=rewards.dtype, device=rewards.device,
+            )
+            rewards = (rewards - eos_penalties).clamp(min=0.0)
 
         advantages = self.compute_advantages(rewards, group_size=G)
         log.info(
-            "Scoring done in %.1fs — mean_reward=%.3f std=%.3f min=%.3f max=%.3f",
+            "Scoring done in %.1fs — mean_reward=%.3f std=%.3f min=%.3f max=%.3f has_eos=%.1f%%",
             t_score(), rewards.mean().item(), rewards.std().item(),
-            rewards.min().item(), rewards.max().item(),
+            rewards.min().item(), rewards.max().item(), has_eos_rate * 100.0,
         )
 
         # ── Forward-backward on each actor with its shard ─────────────────
-        loss_fn_kwargs = dict(cliprange=self.cliprange, kl_coef=self.kl_coef)
+        loss_fn_kwargs = dict(
+            cliprange=self.cliprange,
+            kl_coef=self.kl_coef,
+            length_norm_mode=self.length_norm_mode,
+        )
 
         idx = 0
         total_loss = 0.0
         t_log_probs_total = 0.0
         t_fwd_bwd_total = 0.0
+        lp_mb = max(self.micro_batch_size * 2, 16)
 
         with timer("train") as t_train:
             # Submit all log-prob tasks in parallel across actors
             with timer() as t_lp:
                 old_lp_futures = [
-                    actor.get_log_probs.remote(gen.full_ids, gen.prompt_len)
+                    actor.get_log_probs.remote(
+                        gen.full_ids, gen.prompt_len, micro_batch_size=lp_mb,
+                    )
                     for actor, gen in zip(actors, generations)
                 ]
                 ref_lp_futures = [
                     actor.get_log_probs.remote(
-                        gen.full_ids, gen.prompt_len, use_ref=True,
+                        gen.full_ids, gen.prompt_len, use_ref=True, micro_batch_size=lp_mb,
                     )
                     for actor, gen in zip(actors, generations)
                 ]
@@ -196,10 +215,15 @@ class GRPOAlgorithm(Algorithm):
         gpu_stats = ray.get([a.get_gpu_stats.remote() for a in actors])
         gpu_metrics = self._aggregate_gpu_stats(gpu_stats)
 
-        # ── Metrics ───────────────────────────────────────────────────────
-        kl = ray.get(actors[0].get_kl.remote(
-            generations[0].full_ids, generations[0].prompt_len,
-        ))
+        # ── Metrics (reuse old_lps & ref_lps instead of an extra forward pass) ──
+        kl_vals = []
+        for old_lp, ref_lp in zip(old_lps, ref_lps):
+            mask_f = old_lp.mask.float()
+            counts = mask_f.sum(-1).clamp(min=1)
+            log_ratio = ref_lp.per_token - old_lp.per_token
+            pt_kl = (torch.exp(log_ratio) - log_ratio - 1.0) * mask_f
+            kl_vals.append(pt_kl.sum(-1) / counts)
+        kl_mean = torch.cat(kl_vals, dim=0).mean().item() if kl_vals else 0.0
 
         reward_groups = rewards.view(-1, G)
         gen_time = max(t_gen(), 1e-6)
@@ -213,13 +237,16 @@ class GRPOAlgorithm(Algorithm):
             "reward_max": rewards.max().item(),
             "reward_best": reward_groups.max(dim=1).values.mean().item(),
             "reward_worst": reward_groups.min(dim=1).values.mean().item(),
-            "kl": kl["kl_per_seq"].mean().item(),
+            "kl": kl_mean,
             "adv_mean": advantages.mean().item(),
             "adv_std": advantages.std().item(),
             "grad_norm": backward_result.grad_norm,
             "lr": backward_result.lr,
             "mean_completion_len": sum(comp_lengths) / max(len(comp_lengths), 1),
             "mean_length_penalty": penalties.mean().item() if self.length_penalty_per_kb > 0 else 0.0,
+            "mean_eos_penalty": eos_penalties.mean().item() if self.eos_penalty > 0 else 0.0,
+            "has_eos_rate": has_eos_rate,
+            "truncated_rate": 1.0 - has_eos_rate,
             # ── Wall-clock timing breakdown ───────────────────────────
             "time/generation": t_gen(),
             "time/scoring": t_score(),

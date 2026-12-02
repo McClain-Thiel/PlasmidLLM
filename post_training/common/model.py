@@ -348,23 +348,39 @@ class ModelActor:
         prompt_len: int,
         *,
         use_ref: bool = False,
+        micro_batch_size: int | None = None,
     ) -> LogProbResult:
         """Per-token log-probs for completion tokens.  No gradient."""
         model = self.ref_model if use_ref else self.model
-        full_ids = full_ids.to(self.device)
 
         was_training = model.training
         model.eval()
         with torch.no_grad():
-            lp, mask = self._completion_log_probs(model, full_ids, prompt_len)
+            n = full_ids.shape[0]
+            if micro_batch_size is None or micro_batch_size >= n:
+                lp, mask = self._completion_log_probs(
+                    model, full_ids.to(self.device), prompt_len,
+                )
+                lp = lp.cpu()
+                mask = mask.cpu()
+            else:
+                lp_chunks = []
+                mask_chunks = []
+                for start in range(0, n, micro_batch_size):
+                    chunk = full_ids[start : start + micro_batch_size].to(self.device)
+                    c_lp, c_mask = self._completion_log_probs(model, chunk, prompt_len)
+                    lp_chunks.append(c_lp.cpu())
+                    mask_chunks.append(c_mask.cpu())
+                lp = torch.cat(lp_chunks, dim=0)
+                mask = torch.cat(mask_chunks, dim=0)
         if was_training:
             model.train()
 
         counts = mask.sum(-1).clamp(min=1)
         return LogProbResult(
-            per_token=lp.cpu(),
-            mask=mask.cpu(),
-            mean_per_seq=(lp.sum(-1) / counts).cpu(),
+            per_token=lp,
+            mask=mask,
+            mean_per_seq=(lp.sum(-1) / counts),
         )
 
     def get_entropy(

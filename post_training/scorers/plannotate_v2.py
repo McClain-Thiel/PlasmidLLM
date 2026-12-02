@@ -78,11 +78,21 @@ def complete_orfs(dna: str, min_aa: int = 30) -> list[str]:
     return sorted(proteins)
 
 
+NOISY_PROMPT_TOKENS = frozenset({"<ELEM_IRES>", "<ELEM_TRACRRNA>"})
+
+
 def reward_components(
     expected: set[str], detected: set[str], intact: set[str],
     f1_weight: float = 0.6, orf_weight: float = 0.3, tag_weight: float = 0.1,
+    extra_component_penalty: float = 0.0,
+    extra_ori_amr_penalty: float = 0.0,
+    extra_penalty_cap: float = 0.35,
 ) -> dict[str, Any]:
-    """Normalize over applicable terms; absent AMR/TAG requests earn no free bonus."""
+    """Normalize over applicable terms; absent AMR/TAG requests earn no free bonus.
+
+    Optional explicit penalties discourage unrequested elements (especially
+    incompatible extra ORIs and unrequested AMR markers) beyond soft F1 dilution.
+    """
     found = expected & detected
     precision = len(found) / len(detected) if detected else 0.0
     recall = len(found) / len(expected) if expected else 0.0
@@ -94,11 +104,20 @@ def reward_components(
     denominator = f1_weight + orf_weight * bool(amr) + tag_weight * bool(tags)
     reward = (f1_weight * f1 + orf_weight * orf_recall + tag_weight * tag_recall)
     reward = reward / denominator if expected else 0.0
+    extras = detected - expected
+    extra_components = len(extras)
+    extra_ori_amr = sum(t.startswith(("<ORI_", "<AMR_")) for t in extras)
+    extra_penalty = min(
+        extra_penalty_cap,
+        extra_component_penalty * extra_components + extra_ori_amr_penalty * extra_ori_amr,
+    )
+    if expected and extra_penalty > 0.0:
+        reward = max(0.0, reward - extra_penalty)
     return dict(reward=reward, f1=f1, precision=precision, recall=recall,
                 intact_orf_recall=orf_recall, peptide_tag_recall=tag_recall,
-                extra_components=len(detected - expected),
-                extra_ori_amr=sum(t.startswith(("<ORI_", "<AMR_"))
-                                  for t in detected - expected),
+                extra_components=extra_components,
+                extra_ori_amr=extra_ori_amr,
+                extra_penalty=extra_penalty,
                 expected=sorted(expected), detected=sorted(detected), intact=sorted(intact))
 
 
@@ -109,6 +128,10 @@ class PlannotateV2Scorer(Scorer):
         min_identity: float = 90.0, min_coverage: float = 80.0,
         intact_coverage: float = 90.0, num_threads: int = 4,
         f1_weight: float = 0.6, orf_weight: float = 0.3, tag_weight: float = 0.1,
+        extra_component_penalty: float = 0.0,
+        extra_ori_amr_penalty: float = 0.0,
+        extra_penalty_cap: float = 0.35,
+        exclude_noisy_tokens: bool = False,
     ) -> None:
         if motif_registry_df is None and motif_registry_path is None:
             raise ValueError("A motif registry is required")
@@ -116,13 +139,23 @@ class PlannotateV2Scorer(Scorer):
             raise ValueError("Identity/coverage must be percentages in (0, 100]")
         if f1_weight <= 0 or min(orf_weight, tag_weight) < 0 or num_threads < 1:
             raise ValueError("Invalid reward weights or thread count")
+        if min(extra_component_penalty, extra_ori_amr_penalty, extra_penalty_cap) < 0:
+            raise ValueError("Extra-element penalty parameters must be non-negative")
         registry = (motif_registry_df if motif_registry_df is not None
                     else pd.read_parquet(motif_registry_path))
         self.min_identity = min_identity
         self.min_coverage = min_coverage
         self.intact_coverage = intact_coverage
         self.num_threads = num_threads
-        self.weights = dict(f1_weight=f1_weight, orf_weight=orf_weight, tag_weight=tag_weight)
+        self.exclude_noisy_tokens = exclude_noisy_tokens
+        self.weights = dict(
+            f1_weight=f1_weight,
+            orf_weight=orf_weight,
+            tag_weight=tag_weight,
+            extra_component_penalty=extra_component_penalty,
+            extra_ori_amr_penalty=extra_ori_amr_penalty,
+            extra_penalty_cap=extra_penalty_cap,
+        )
         self.db_dir = Path(tempfile.mkdtemp(prefix="reward_v2_", dir=db_dir))
         self.tags = {t: set(peptides) for t, peptides in TAG_PEPTIDES.items()
                      if t in set(registry.token)}
@@ -220,7 +253,10 @@ class PlannotateV2Scorer(Scorer):
     def score_batch_detailed(self, prompts: list[str], sequences: list[str]) -> list[dict]:
         if len(prompts) != len(sequences):
             raise ValueError("Prompt/sequence counts differ")
-        expected = [set(_parse_hard_tokens(p)) for p in prompts]
+        expected = [
+            set(_parse_hard_tokens(p)) - (NOISY_PROMPT_TOKENS if self.exclude_noisy_tokens else set())
+            for p in prompts
+        ]
         requested = set().union(*expected)
         unsupported = requested - self.supported
         unsupported |= {t for t in requested if t.startswith("<AMR_")} - self.intact_supported
@@ -259,9 +295,11 @@ class PlannotateV2Scorer(Scorer):
             )
             detected |= {t for t, peptides in self.tags.items()
                          if any(peptide in p for peptide in peptides for p in orfs[i])}
+            if self.exclude_noisy_tokens:
+                detected -= NOISY_PROMPT_TOKENS
             results.append(reward_components(req, detected, intact, **self.weights))
         keys = ("f1", "precision", "recall", "intact_orf_recall", "peptide_tag_recall",
-                "extra_components", "extra_ori_amr")
+                "extra_components", "extra_ori_amr", "extra_penalty")
         self.last_diagnostics = {k: sum(r[k] for r in results) / len(results)
                                  for k in keys} if results else {}
         for prefix, metric in (("<AMR_", "intact_orf_recall"),

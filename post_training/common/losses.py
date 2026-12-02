@@ -77,6 +77,7 @@ def grpo_loss(
     *,
     cliprange: float = 0.2,
     kl_coef: float = 0.1,
+    length_norm_mode: str = "per_seq",
     **kwargs,
 ) -> torch.Tensor:
     mask_f = mask.float()
@@ -89,7 +90,16 @@ def grpo_loss(
 
     surr1 = ratio * adv
     surr2 = torch.clamp(ratio, 1 - cliprange, 1 + cliprange) * adv
-    policy_loss = -(torch.min(surr1, surr2) * mask_f).sum(-1) / counts
+    if length_norm_mode == "fixed_max":
+        # Dr.GRPO unbiased length normalization: normalize by a constant sequence
+        # horizon rather than per-sequence length so long negative-advantage
+        # rollouts do not receive diluted per-token penalties.
+        norm_denom = float(max(mask.shape[-1], 1))
+        policy_loss = -(torch.min(surr1, surr2) * mask_f).sum(-1) / norm_denom
+    elif length_norm_mode == "per_seq":
+        policy_loss = -(torch.min(surr1, surr2) * mask_f).sum(-1) / counts
+    else:
+        raise ValueError(f"Unsupported length_norm_mode: {length_norm_mode!r}")
 
     # KL(π ‖ π_ref) via Schulman unbiased estimator
     log_ratio = ref_log_probs - log_probs

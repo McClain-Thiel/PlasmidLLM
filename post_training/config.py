@@ -52,6 +52,7 @@ class PostTrainingConfig:
     kl_coef: float = 0.1
     cliprange: float = 0.2
     num_generations: int = 4
+    length_norm_mode: str = "per_seq"    # "per_seq" (default) or "fixed_max" (Dr.GRPO)
 
     # PPO-specific
     entropy_coeff: float = 0.01
@@ -64,10 +65,11 @@ class PostTrainingConfig:
     scorer: str = "substring"
     scorer_kwargs: dict[str, Any] = field(default_factory=dict)
 
-    # ── Length penalty (applied post-scoring in GRPO) ─────────────────────
+    # ── Length & EOS penalties (applied post-scoring in GRPO) ─────────────
     length_penalty_per_kb: float = 0.0   # 0 = disabled
     length_soft_max: float = 8000.0      # chars beyond this are penalised
     length_penalty_cap: float = 0.15     # max total penalty
+    eos_penalty: float = 0.0             # penalty when completion lacks <EOS>
 
     # ── Generation ────────────────────────────────────────────────────────
     max_new_tokens: int = 2500
@@ -131,6 +133,8 @@ class PostTrainingConfig:
                 "length_penalty_per_kb": self.length_penalty_per_kb,
                 "length_soft_max": self.length_soft_max,
                 "length_penalty_cap": self.length_penalty_cap,
+                "eos_penalty": self.eos_penalty,
+                "length_norm_mode": self.length_norm_mode,
             }
         elif self.algorithm == "ppo":
             return {
