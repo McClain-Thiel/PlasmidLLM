@@ -52,3 +52,7 @@ validation_summary_path = REPO / "eval/runs/grpo_v3_candidate_step50_s42_campaig
 validation_summary = (
     json.loads(validation_summary_path.read_text()) if validation_summary_path.exists() else {}
 )
+frozen_summary_path = REPO / "eval/runs/grpo_v3_candidate_step50_frozen_s42_campaign.json"
+frozen_summary = (
+    json.loads(frozen_summary_path.read_text()) if frozen_summary_path.exists() else {}
+)
