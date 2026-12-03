@@ -7,6 +7,7 @@ set -eu
 : "${CHECKPOINT_STEP:?Set CHECKPOINT_STEP to the checkpoint step}"
 
 PANEL="${PANEL:-eval/runs/scaling_v3/inputs/validation_panel_v1.parquet}"
+N_PROMPTS="${N_PROMPTS:-463}"
 DECODE_SEED="${DECODE_SEED:-42}"
 TRAINING_SEED="${TRAINING_SEED:-42}"
 EVAL_POPULATION="${EVAL_POPULATION:-validation}"
@@ -28,7 +29,7 @@ else
 fi
 python eval/scripts/generate.py \
     --model "$CHECKPOINT" "$@" \
-    --prompts "$PANEL" --prompts-verbatim --n 463 \
+    --prompts "$PANEL" --prompts-verbatim --n "$N_PROMPTS" \
     --batch-size 64 --max-new-tokens 4096 \
     --temperature 0.85 --top-k 50 --top-p 0.95 \
     --seed "$DECODE_SEED" --device cuda --output-dir "$OUT"
